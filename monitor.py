@@ -45,6 +45,7 @@ and can be tuned without touching the logic.
 from __future__ import annotations
 
 import argparse
+from html import unescape as _html_unescape
 import json
 import logging
 import os
@@ -412,6 +413,35 @@ def fetch(url: str, accept: str = "text/html,application/xhtml+xml",
     return text
 
 
+HOST_GAP_SEC = 2.0  # between two requests to one site: stay under rate limits
+_LAST_HIT: dict[str, float] = {}
+
+_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
+_CF_CODE_RE = re.compile(r"error(?:\s+code)?:?\s*(1\d{3})\b", re.I)
+
+
+def _block_reason(text: str) -> str:
+    """What a firewall page says, in a few words: the page title and, for
+    Cloudflare, its error code (1015 = rate limited, 1020 = firewall rule,
+    1005-1009 = network/country ban) instead of raw HTML."""
+    if "<" not in text[:200]:
+        return _norm_ws(text[:80])
+    title = _TITLE_RE.search(text)
+    code = _CF_CODE_RE.search(re.sub(r"<[^>]+>", " ", text))
+    parts = [f"Cloudflare error {code.group(1)}" if code else "",
+             _norm_ws(_html_unescape(title.group(1)))[:60] if title else ""]
+    return " - ".join(x for x in parts if x) or "firewall page"
+
+
+def _wait_turn(url: str) -> None:
+    """Space out requests to the same site (several sources share one)."""
+    host = urlparse(url).netloc
+    wait = _LAST_HIT.get(host, 0) + HOST_GAP_SEC - time.monotonic()
+    if wait > 0:
+        time.sleep(wait)
+    _LAST_HIT[host] = time.monotonic()
+
+
 def _fetch_uncached(url: str, accept: str, json_body: dict | None,
                     extra_headers: dict | None, form_body: dict | None = None) -> str:
     headers = {
@@ -423,6 +453,7 @@ def _fetch_uncached(url: str, accept: str, json_body: dict | None,
     last_err: Exception | None = None
     for attempt in range(1, REQUEST_RETRIES + 1):
         try:
+            _wait_turn(url)
             if json_body is not None:
                 resp = requests.post(url, json=json_body, headers=headers,
                                      timeout=REQUEST_TIMEOUT)
@@ -432,11 +463,12 @@ def _fetch_uncached(url: str, accept: str, json_body: dict | None,
             else:
                 resp = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
             if resp.status_code in (401, 403, 429):
-                body = _norm_ws(resp.text[:400])
+                body = _norm_ws(resp.text[:3000])
                 if any(m in body.lower() for m in _BLOCK_MARKERS + ("forbidden",)):
                     # A firewall answer: retrying from the same IP won't help.
                     raise SiteBlockedError(
-                        f"site blocked this server's IP (HTTP {resp.status_code}: {body[:80]})")
+                        f"site refused this connection (HTTP {resp.status_code}: "
+                        f"{_block_reason(resp.text[:20000])})")
             resp.raise_for_status()
             if "charset" not in resp.headers.get("content-type", "").lower():
                 resp.encoding = "utf-8"  # requests would assume ISO-8859-1
@@ -1548,7 +1580,7 @@ def check_unavailable(raw: str) -> None:
     if any(m in head for m in _MAINTENANCE_MARKERS):
         raise SiteMaintenanceError(f"site is down for maintenance: {(title or text)[:80]}")
     if any(m in text.lower() for m in _BLOCK_MARKERS):
-        raise SiteBlockedError(f"site blocked this server's IP: {text[:120]}")
+        raise SiteBlockedError(f"site refused this connection: {(title or text)[:120]}")
 
 
 _BLOCK_MARKERS = ("ip address has been banned", "access denied", "you have been blocked",
